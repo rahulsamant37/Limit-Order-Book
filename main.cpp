@@ -1,270 +1,116 @@
-#include <iostream>
-#include <vector>
-#include <map>
-#include <unordered_map>
-#include <chrono>
 #include <algorithm>
-#include <memory>
-#include <random>
+#include <chrono>
+#include <cstddef>
 #include <iomanip>
+#include <iostream>
 #include <numeric>
+#include <random>
+#include <string>
+#include <vector>
 
-/**
- * High-Performance Limit Order Book (LOB) & Matching Engine
- * 
- * Design Decisions:
- * 1. Object Pooling: Orders and PriceLevels are pre-allocated to avoid heap allocations on the hot path.
- * 2. Price-Time Priority: Using std::map for price levels (sorted) and doubly linked lists for time priority.
- * 3. O(1) Cancellation: std::unordered_map provides fast lookup for existing orders.
- * 4. Cache Efficiency: alignas(64) ensures Order objects don't cause false sharing and align with cache lines.
- * 5. Zero-Heap: All objects are sourced from ObjectPools. (Note: std::map nodes still allocate; 
- *    in ultra-HFT, use a custom allocator or fixed-size array for price levels).
- */
+#include "MatchingEngine.h"
 
-using OrderID = uint64_t;
-using Price = int64_t;
-using Quantity = uint64_t;
-
-enum class Side { Buy, Sell };
-
-struct alignas(64) Order {
-    OrderID id;
-    Price price;
-    Quantity quantity;
-    Side side;
-    Order* prev = nullptr;
-    Order* next = nullptr;
-};
-
-struct Trade {
-    OrderID maker_id;
-    OrderID taker_id;
-    Price price;
-    Quantity quantity;
-};
-
-struct PriceLevel {
-    Price price;
-    Quantity total_quantity = 0;
-    Order* head = nullptr;
-    Order* tail = nullptr;
-
-    void add_order(Order* order) {
-        if (!head) {
-            head = tail = order;
-            order->prev = order->next = nullptr;
-        } else {
-            tail->next = order;
-            order->prev = tail;
-            order->next = nullptr;
-            tail = order;
-        }
-        total_quantity += order->quantity;
+void show_result(MatchingEngine& book) {
+    for (const Trade& trade : book.get_recent_trades()) {
+        std::cout << "  Trade of " << trade.quantity << " at " << trade.price
+                  << " between resting order #" << trade.maker_id
+                  << " and incoming order #" << trade.taker_id << '\n';
     }
+    book.clear_trades();
+    book.print_visual();
+}
 
-    void remove_order(Order* order) {
-        if (order->prev) order->prev->next = order->next;
-        if (order->next) order->next->prev = order->prev;
-        if (order == head) head = order->next;
-        if (order == tail) tail = order->prev;
-        total_quantity -= order->quantity;
-        order->prev = order->next = nullptr;
-    }
-};
+void run_demo() {
+    MatchingEngine book(100);
+    std::cout << "Limit order book demo\n";
 
-template<typename T>
-class ObjectPool {
-public:
-    ObjectPool(size_t capacity) : capacity_(capacity) {
-        pool_.resize(capacity);
-        for (size_t i = 0; i < capacity; ++i) {
-            free_list_.push_back(&pool_[i]);
-        }
-    }
+    std::cout << "\n1. Order #1 offers to buy 50 units at 100.\n";
+    book.limit_order(1, 100, 50, Side::Buy);
+    show_result(book);
 
-    T* allocate() {
-        if (free_list_.empty()) return nullptr;
-        T* obj = free_list_.back();
-        free_list_.pop_back();
-        return obj;
-    }
+    std::cout << "\n2. Order #2 offers to buy 100 units at 95.\n";
+    book.limit_order(2, 95, 100, Side::Buy);
+    show_result(book);
 
-    void deallocate(T* obj) {
-        free_list_.push_back(obj);
-    }
+    std::cout << "\n3. Order #3 offers to sell 75 units at 105.\n";
+    book.limit_order(3, 105, 75, Side::Sell);
+    show_result(book);
 
-private:
-    size_t capacity_;
-    std::vector<T> pool_;
-    std::vector<T*> free_list_;
-};
+    const Quantity market_sell_quantity = 30;
+    std::cout << "\n4. Order #4 sells " << market_sell_quantity << " units at the best available price.\n";
+    book.market_order(4, market_sell_quantity, Side::Sell);
+    show_result(book);
 
-class MatchingEngine {
-public:
-    MatchingEngine(size_t max_orders) 
-        : order_pool_(max_orders), level_pool_(max_orders / 10) {
-        trades_.reserve(10000); // Buffer for trades
-    }
+    std::cout << "\n5. Order #5 offers to sell 40 units at 98 or higher.\n";
+    book.limit_order(5, 98, 40, Side::Sell);
+    show_result(book);
 
-    void limit_order(OrderID id, Price price, Quantity qty, Side side) {
-        if (side == Side::Buy) {
-            match(id, price, qty, side, asks_, bids_);
-        } else {
-            match(id, price, qty, side, bids_, asks_);
-        }
-    }
+    std::cout << "\n6. Cancel the rest of order #5.\n";
+    book.cancel_order(5);
+    show_result(book);
+}
 
-    void market_order(OrderID id, Quantity qty, Side side) {
-        // Market orders match at any price
-        Price price = (side == Side::Buy) ? std::numeric_limits<Price>::max() : 0;
-        limit_order(id, price, qty, side);
-    }
+void run_benchmark() {
+    constexpr std::size_t operation_count = 1'000'000;
+    MatchingEngine book(operation_count);
+    std::mt19937 generator(42); // Repeat the same workload on each run.
+    std::uniform_int_distribution<int> actions(0, 9);
+    std::uniform_int_distribution<Price> prices(9900, 10100);
+    std::uniform_int_distribution<Quantity> quantities(1, 100);
 
-    void cancel_order(OrderID id) {
-        auto it = orders_.find(id);
-        if (it == orders_.end()) return;
-
-        Order* order = it->second;
-        if (order->side == Side::Buy) {
-            cancel_internal(id, order, bids_);
-        } else {
-            cancel_internal(id, order, asks_);
-        }
-    }
-
-    const std::vector<Trade>& get_recent_trades() const { return trades_; }
-    void clear_trades() { trades_.clear(); }
-
-private:
-    template<typename Levels>
-    void cancel_internal(OrderID id, Order* order, Levels& levels) {
-        auto lit = levels.find(order->price);
-        if (lit != levels.end()) {
-            lit->second->remove_order(order);
-            if (lit->second->total_quantity == 0) {
-                level_pool_.deallocate(lit->second);
-                levels.erase(lit);
-            }
-        }
-        orders_.erase(id);
-        order_pool_.deallocate(order);
-    }
-
-    template<typename OpponentLevels, typename MyLevels>
-    void match(OrderID id, Price price, Quantity qty, Side side, OpponentLevels& opp_levels, MyLevels& my_levels) {
-        Quantity remaining = qty;
-
-        while (remaining > 0 && !opp_levels.empty()) {
-            auto it = opp_levels.begin();
-            
-            // Check if price crossing occurs
-            if ((side == Side::Buy && it->first > price) || (side == Side::Sell && it->first < price)) 
-                break;
-
-            PriceLevel* level = it->second;
-            while (remaining > 0 && level->head) {
-                Order* maker = level->head;
-                Quantity fill = std::min(remaining, maker->quantity);
-                
-                // Record trade (only record if needed, here we just increment counter to keep perf)
-                trade_count_++;
-                // trades_.push_back({maker->id, id, maker->price, fill});
-                
-                remaining -= fill;
-                maker->quantity -= fill;
-                level->total_quantity -= fill;
-
-                if (maker->quantity == 0) {
-                    level->remove_order(maker);
-                    orders_.erase(maker->id);
-                    order_pool_.deallocate(maker);
-                }
-            }
-
-            if (level->total_quantity == 0) {
-                level_pool_.deallocate(level);
-                opp_levels.erase(it);
-            }
-        }
-
-        // Add remaining to book if not fully filled (for limit orders)
-        // market orders shouldn't sit in book, but they'll match everything due to extreme price.
-        // If still remaining, it's effectively a "fill or kill" or we can discard. 
-        // Here we treat it as a limit order at 'price'.
-        if (remaining > 0 && price != 0 && price != std::numeric_limits<Price>::max()) {
-            Order* new_order = order_pool_.allocate();
-            new_order->id = id;
-            new_order->price = price;
-            new_order->quantity = remaining;
-            new_order->side = side;
-            
-            auto lit = my_levels.find(price);
-            if (lit == my_levels.end()) {
-                PriceLevel* level = level_pool_.allocate();
-                level->price = price;
-                level->total_quantity = 0;
-                level->head = level->tail = nullptr;
-                lit = my_levels.insert({price, level}).first;
-            }
-            lit->second->add_order(new_order);
-            orders_[id] = new_order;
-        }
-    }
-
-    std::map<Price, PriceLevel*, std::greater<Price>> bids_;
-    std::map<Price, PriceLevel*> asks_;
-    std::unordered_map<OrderID, Order*> orders_;
-    ObjectPool<Order> order_pool_;
-    ObjectPool<PriceLevel> level_pool_;
-    std::vector<Trade> trades_;
-    uint64_t trade_count_ = 0;
-};
-
-int main() {
-    const int NUM_ORDERS = 1000000;
-    MatchingEngine engine(NUM_ORDERS + 100);
-    
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<Price> price_dist(9900, 10100);
-    std::uniform_int_distribution<Quantity> qty_dist(1, 100);
-    std::uniform_int_distribution<int> action_dist(0, 9); // 10% cancel, 10% market, 80% limit
-
+    using Clock = std::chrono::steady_clock;
     std::vector<long long> latencies;
-    latencies.reserve(NUM_ORDERS);
+    latencies.reserve(operation_count);
+    std::size_t trade_count = 0;
 
-    auto start = std::chrono::high_resolution_clock::now();
-    
-    for (int i = 0; i < NUM_ORDERS; ++i) {
-        auto t1 = std::chrono::high_resolution_clock::now();
-        
-        int action = action_dist(gen);
-        if (action == 0) { // Cancel
-            engine.cancel_order(i > 10 ? i - 10 : 0); 
-        } else if (action == 1) { // Market
-            engine.market_order(i, qty_dist(gen), i % 2 == 0 ? Side::Buy : Side::Sell);
-        } else { // Limit
-            engine.limit_order(i, price_dist(gen), qty_dist(gen), i % 2 == 0 ? Side::Buy : Side::Sell);
+    const auto start = Clock::now();
+    for (OrderID id = 1; id <= operation_count; ++id) {
+        const int action = actions(generator);
+        const Price price = prices(generator);
+        const Quantity quantity = quantities(generator);
+        const Side side = (id % 2 == 0) ? Side::Buy : Side::Sell;
+
+        const auto before = Clock::now();
+        if (action == 0) {
+            book.cancel_order(id > 10 ? id - 10 : 0);
+        } else if (action == 1) {
+            book.market_order(id, quantity, side);
+        } else {
+            book.limit_order(id, price, quantity, side);
         }
-        
-        auto t2 = std::chrono::high_resolution_clock::now();
-        latencies.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
+        const auto after = Clock::now();
+        latencies.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(after - before).count());
+
+        trade_count += book.get_recent_trades().size();
+        book.clear_trades();
     }
-
-    auto end = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double> diff = end - start;
-
+    const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    const double mean_ns = std::accumulate(latencies.begin(), latencies.end(), 0.0) / operation_count;
     std::sort(latencies.begin(), latencies.end());
-    
-    std::cout << std::fixed << std::setprecision(2);
-    std::cout << "--- LOB Benchmark Results ---" << std::endl;
-    std::cout << "Total Orders: " << NUM_ORDERS << std::endl;
-    std::cout << "Total Time:   " << diff.count() << "s" << std::endl;
-    std::cout << "Throughput:   " << (NUM_ORDERS / diff.count() / 1e6) << " million orders/sec" << std::endl;
-    std::cout << "Mean Latency: " << (std::accumulate(latencies.begin(), latencies.end(), 0LL) / NUM_ORDERS) << "ns" << std::endl;
-    std::cout << "p50 Latency:  " << latencies[NUM_ORDERS * 0.50] << "ns" << std::endl;
-    std::cout << "p99 Latency:  " << latencies[NUM_ORDERS * 0.99] << "ns" << std::endl;
-    std::cout << "p99.9 Latency:" << latencies[NUM_ORDERS * 0.999] << "ns" << std::endl;
 
-    return 0;
+    std::cout << std::fixed << std::setprecision(2)
+              << "Limit order book benchmark\n"
+              << "Operations       " << operation_count << '\n'
+              << "Trades           " << trade_count << '\n'
+              << "Elapsed time     " << seconds << " s\n"
+              << "Throughput       " << operation_count / seconds / 1e6 << " million operations/s\n"
+              << "Mean latency     " << mean_ns << " ns\n"
+              << "p50 latency      " << latencies[operation_count / 2 - 1] << " ns\n"
+              << "p99 latency      " << latencies[operation_count * 99 / 100 - 1] << " ns\n"
+              << "p99.9 latency    " << latencies[operation_count * 999 / 1000 - 1] << " ns\n";
+
+    std::cout << "\nBest 10 price levels on each side\n";
+    book.print_visual(10);
+}
+
+int main(int argc, char** argv) {
+    const std::string mode = (argc == 1) ? "benchmark" : argv[1];
+    if (argc <= 2 && mode == "benchmark") {
+        run_benchmark();
+    } else if (argc == 2 && mode == "demo") {
+        run_demo();
+    } else {
+        std::cerr << "Usage: " << argv[0] << " [demo|benchmark]\n";
+        return 1;
+    }
 }
